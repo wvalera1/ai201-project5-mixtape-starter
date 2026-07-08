@@ -288,3 +288,50 @@ equal), matching the same guard `add_to_playlist()` uses; (3) ran the full
 passed), and the only failures are the two pre-existing, not-yet-fixed
 `test_playlists.py` failures for Issue #5, confirming this change didn't
 touch playlist behavior.
+
+### Issue #5 — The last song in a playlist never shows up
+
+**How I reproduced it:** on the real running server, queried
+`playlist_entries` directly for "Friday Energy" (darius's own playlist) and
+found 7 raw rows (positions 1–7), then called
+`GET /playlists/<friday_energy_id>/songs`, which returned `count: 6`, missing
+position 7. Simulated adding an 8th song via a direct `playlist_entries`
+insert (since `POST` to that route is separately broken — see side discovery
+above) and re-fetched: position 7 reappeared and position 8 (the new song)
+became the new missing entry — the exact "swap" darius described.
+
+**How I found the root cause:** started at `routes/playlists.py::get_songs()`,
+which calls `services.playlist_service.get_playlist_songs()` — the only
+function in the path. Read it top to bottom: it validates the playlist
+exists, then builds a query joining `playlist_entries` and ordering by
+`position` ascending — correct so far, and matches the docstring's claim that
+songs come back "in the order they were added." The very next and only other
+line is `return [song.to_dict() for song in songs[:-1]]`. That `[:-1]` was
+the moment of certainty: the query itself is right (verified by printing
+`songs` before the return and seeing all 7 in correct order), but the return
+statement slices off the last element of an already-correctly-ordered list —
+which, combined with ascending position order, is always the most recently
+added song. The function's own docstring even says "this function returns
+all songs in the playlist," directly contradicting the line right below it.
+
+**The root cause:** `get_playlist_songs()` queries and orders the songs
+correctly, but its return statement applies a Python slice, `songs[:-1]`,
+that unconditionally drops the last item of the list before converting to
+dicts. Because the list is ordered ascending by `position`, the dropped item
+is always the highest-position (most recently added) song — not a random
+one. This explains darius's exact symptom: the count reported by the
+playlist's song list is always one less than reality, the missing song is
+always the newest, and adding another song "frees" the previous most-recent
+song only because the new song becomes the new highest position and is now
+the one getting sliced off.
+
+**My fix and side-effect check:** changed the return line to
+`[song.to_dict() for song in songs]`, removing the slice entirely — no other
+line needed to change since the query/ordering logic was already correct.
+Verified: (1) `pytest tests/` — all 13 tests pass, including both
+`test_playlist_returns_all_songs` and `test_playlist_returns_songs_in_order`,
+which were the two failing before this fix; (2) manually checked the sharper
+edge of this same boundary — a playlist with exactly one song — which the
+old code would have returned as an **empty list** (`[x][:-1] == []`); after
+the fix it correctly returns that one song; (3) re-confirmed ordering is
+still ascending by position (not just "all songs present, order unchecked").
