@@ -244,3 +244,47 @@ re-verified manually: consecutive Saturday → Sunday → Monday now correctly
 goes 12 → 13 → 14, and separately confirmed the other side of the boundary
 still works — a real skipped day (Saturday → Monday, skipping Sunday
 entirely) still resets the streak to 1, so genuine gaps are unaffected.
+
+### Issue #4 — I got notified when a friend added my song to a playlist but not when they rated it
+
+**How I reproduced it:** on the real running server, checked
+`GET /users/<nova_id>/notifications` (baseline: 1 existing notification),
+then `POST /songs/<midnight_drive_id>/rate` with kenji rating a song nova
+shared, confirmed via direct DB query that the `Rating` row was saved
+correctly, then re-checked nova's notifications — still just the 1 original
+notification, nothing new for the rating.
+
+**How I found the root cause:** started at `routes/songs.py::rate()`, which
+calls `services.notification_service.rate_song()` — the only function in the
+call path. Read `rate_song()` top to bottom: it validates the score,
+validates the song/user exist, upserts the `Rating` row, commits, and
+returns. There is no other function call after the commit — nothing that
+could plausibly create a `Notification`. To confirm this wasn't just a
+naming/indirection issue, I diffed it against `add_to_playlist()` in the same
+file, since that's the working notification path from the same module. Both
+functions have the identical shape (look up entities → mutate → check
+`song.shared_by != actor_id` → notify), but `add_to_playlist()` has a final
+block calling `create_notification(...)` and `rate_song()` has no equivalent
+block at all — confirmed by re-reading the full function body, not just
+skimming for a call.
+
+**The root cause:** `rate_song()` in `notification_service.py` saves the
+`Rating` row and returns without ever calling `create_notification()`. It's
+not a broken condition or wrong comparison — the notification step is simply
+absent from this function, while its sibling `add_to_playlist()` in the same
+file has the equivalent step. Nothing routes a rating event to the
+notification system at all, so no `Notification` row can ever exist for a
+rating, for any user.
+
+**My fix and side-effect check:** added a block at the end of `rate_song()`,
+mirroring `add_to_playlist()`'s pattern exactly — if `song.shared_by !=
+user_id`, call `create_notification(user_id=song.shared_by,
+notification_type="song_rated", body=f"{rater.username} rated your song
+'{song.title}' {score} stars.")`. Verified: (1) a friend rating creates
+exactly one notification with the correct body/type; (2) a user rating their
+own shared song does **not** self-notify (checked before/after counts stay
+equal), matching the same guard `add_to_playlist()` uses; (3) ran the full
+`pytest tests/` suite — the streak and search suites are unaffected (11
+passed), and the only failures are the two pre-existing, not-yet-fixed
+`test_playlists.py` failures for Issue #5, confirming this change didn't
+touch playlist behavior.
