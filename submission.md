@@ -1,0 +1,124 @@
+# Mixtape — Bug Hunt Submission
+
+## Codebase Map
+
+### App structure
+
+- **app.py** — Flask application factory (`create_app`). Configures a SQLite DB
+  (`DATABASE_URL` env var, falling back to `sqlite:///mixtape.db`), initializes
+  `flask_sqlalchemy`, and registers four blueprints under path prefixes:
+  `/songs`, `/playlists`, `/users`, `/feed`. Calls `db.create_all()` at startup
+  so the schema exists even without migrations. There is no `/` route — the
+  app is a pure JSON API, so hitting the bare root URL in a browser always 404s.
+
+- **models.py** — SQLAlchemy models for every entity:
+  - `User` — has `listening_streak` (int) and `last_listened_at` (datetime)
+    columns used directly by the streak feature (no separate streak table).
+    Friendship is a self-referential many-to-many via the `friendships`
+    association table, and it's stored **symmetrically**: seed data inserts
+    both `(u1, u2)` and `(u2, u1)` rows so `user.friends` works in either
+    direction without a join-time OR condition.
+  - `Song` — belongs to the user who shared it (`shared_by`), has many
+    `Rating`s and `ListeningEvent`s, and a many-to-many `tags` relationship
+    through the `song_tags` association table.
+  - `ListeningEvent` — one row per (user, song, timestamp) play. This is the
+    raw event log that both the streak feature and the "listening now"/activity
+    feed are derived from.
+  - `Rating` — one row per (user, song), enforced by a `UniqueConstraint`, so
+    rating twice updates the existing row rather than creating a new one.
+  - `Playlist` — songs live in a many-to-many `playlist_entries` table that
+    (unlike `song_tags`) carries extra columns: `position` (explicit ordering,
+    not insertion order), `added_by`, `added_at`. This is why playlist songs
+    have a deterministic order.
+  - `Notification` — generic `(user_id, notification_type, body, read)` row.
+    There's no polymorphism/subclassing — every notification type (playlist add,
+    rating, etc.) is just a differently-typed row with a pre-rendered body string.
+
+- **routes/** — one blueprint per resource (`songs.py`, `playlists.py`,
+  `users.py`, `feed.py`). Every route follows the same shape: parse
+  request args/JSON → call exactly one `services/` function → serialize the
+  result with `jsonify`, converting a caught `ValueError` into a 4xx response.
+  No business logic lives in routes.
+
+- **services/** — where all the actual logic (and all the bugs) live:
+  - `streak_service.py` — `record_listening_event()` writes a `ListeningEvent`
+    then calls `update_listening_streak()`, which compares `today` to the date
+    of `user.last_listened_at` and increments/resets `user.listening_streak`.
+  - `feed_service.py` — `get_friends_listening_now()` finds the current user's
+    friends, pulls their `ListeningEvent`s newer than a cutoff, and dedupes to
+    one (most recent) event per friend. `get_activity_feed()` is the
+    non-time-filtered sibling (just the last N events).
+  - `search_service.py` — `search_songs()` matches title/artist case-insensitively.
+  - `notification_service.py` — `create_notification()` is the generic
+    constructor; `add_to_playlist()` and `rate_song()` are the two call sites
+    that are supposed to trigger it.
+  - `playlist_service.py` — `get_playlist_songs()` joins `playlist_entries` to
+    fetch songs in `position` order.
+
+- **tests/** — `test_streaks.py`, `test_search.py`, `test_playlists.py` each
+  pin down the *expected* behavior for issues #1, #3, and #5 respectively, with
+  comments like `# Bug causes this to return 4` marking the known-failing
+  assertion. These tests currently fail against the buggy service code — they
+  are the acceptance criteria for those three fixes, not new tests to write.
+
+- **seed_data.py** — builds 5 users with a fixed friendship graph, 25 songs
+  split into "0 tags / 1 tag / 3+ tags" groups (deliberately, to expose issue
+  #3), 3 playlists, and a mix of recent (~10-25 min old) vs. older (2-58 hrs
+  old) listening events (to expose issue #2).
+
+### Pattern noticed
+
+Every route is a thin adapter: parse → delegate to one `services/` function →
+serialize. All state mutation and query logic is isolated in `services/`,
+which is also exactly where the README says the five bugs live — the layering
+makes each bug a one-function, one-file fix rather than something spread
+across the request path.
+
+### Data flow trace — user rates a song
+
+1. Client sends `POST /songs/<song_id>/rate` with `{"user_id", "score"}`.
+2. `routes/songs.py::rate()` validates presence of `user_id`/`score`, then
+   calls `services.notification_service.rate_song(user_id, song_id, score)`.
+3. `rate_song()` validates the score range, looks up the `Song` and `User`,
+   checks for an existing `Rating` row for that `(user, song)` pair (upsert
+   via the unique constraint), saves it, and returns the `Rating`.
+4. **Notably, `rate_song()` never calls `create_notification()`** — contrast
+   with `add_to_playlist()` in the same file, which explicitly calls
+   `create_notification(..., notification_type="song_added_to_playlist", ...)`
+   after appending the song to the playlist. This asymmetry — one mutation
+   path notifies, the sibling path doesn't — is issue #4: the rating is
+   persisted correctly (`GET /songs/<id>` reflects it), but nothing ever
+   writes a `Notification` row for the song's original sharer, so it can never
+   appear from `GET /users/<id>/notifications`.
+
+### What I found reading each service (to verify before fixing)
+
+- **Issue #1 (streak resets on Sunday)** — `update_listening_streak()` in
+  `streak_service.py:73` has `elif days_since_last == 1 and today.weekday() != 6:`.
+  When `days_since_last == 1` (a true consecutive day) but today is Sunday
+  (`weekday() == 6`), this condition is `False`, so execution falls into the
+  `else` branch and resets the streak to 1 instead of incrementing — exactly
+  matching kenji's report and the failing `test_streak_increments_on_sunday`.
+
+- **Issue #2 (stale "listening now")** — `feed_service.py` uses
+  `RECENT_THRESHOLD = timedelta(hours=24)` as a rolling window
+  (`now - 24h`), not a calendar-day boundary. A friend who listened at 11pm
+  stays "listening now" until 11pm the *next* day, not until midnight —
+  matching nova's report exactly.
+
+- **Issue #3 (duplicate search results)** — `search_songs()` in
+  `search_service.py` does `.outerjoin(song_tags, ...)` against `Song` with no
+  `.distinct()`. A song joined to N tag rows fans out into N result rows.
+  Untagged/single-tag songs look fine; 3-tag songs (like "Crown Heights
+  Anthem") come back 3 times — matching simone's report and
+  `test_search_no_duplicates_multi_tag_song`.
+
+- **Issue #4 (missing rating notification)** — see trace above:
+  `rate_song()` has no `create_notification()` call at all.
+
+- **Issue #5 (last playlist song missing)** — `get_playlist_songs()` in
+  `playlist_service.py:66` returns `[song.to_dict() for song in songs[:-1]]`
+  — the `[:-1]` slice unconditionally drops the last song in position order,
+  i.e. whichever was added most recently. Matches darius's report (always the
+  newest song missing, "freed" once another song is added after it) and
+  `test_playlist_returns_all_songs`.
