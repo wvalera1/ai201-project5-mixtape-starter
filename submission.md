@@ -199,3 +199,48 @@ relationship append doesn't populate, causing
 This blocks the "add a song via the API" step of reproducing #5 through the
 route (worked around via direct DB insert instead) and is out of scope for the
 three chosen fixes, but worth flagging separately.
+
+## Root Cause Analysis
+
+### Issue #1 — My listening streak keeps resetting
+
+**How I reproduced it:** called the real, unmodified `update_listening_streak()`
+directly against a `User` with `listening_streak=12` (kenji's actual seeded
+value) and `last_listened_at` set to Saturday 2026-07-04 22:00 UTC, then
+invoked it again with `now` = Sunday 2026-07-05 08:00 UTC — a genuine
+consecutive day. Streak dropped to 1 instead of rising to 13, and a follow-up
+call for Monday brought it to 2 — matching kenji's exact numbers.
+
+**How I found the root cause:** started at `record_listening_event()` in
+`streak_service.py`, which is the only function `routes/songs.py::listen()`
+calls. It delegates all streak math to `update_listening_streak()`. Reading
+that function line by line: it computes `days_since_last` correctly, and the
+`days_since_last == 0` (same day) and `else` (real gap) branches looked
+correct. The `elif` branch was the odd one out —
+`elif days_since_last == 1 and today.weekday() != 6:` — an `and` clause that
+has nothing to do with "was this a consecutive day," which is the only
+question this function is supposed to answer. That extra condition, and the
+fact that `weekday() == 6` is Sunday, was the moment I was confident: it's not
+a suspicious area, it's the literal single line deciding "was this a
+consecutive day" and then additionally, wrongly, asking "and is today not
+Sunday."
+
+**The root cause:** `days_since_last == 1` alone means the user listened
+today and last listened exactly one calendar day ago — the definition of a
+consecutive-day streak, regardless of which weekday it lands on. The code
+added `and today.weekday() != 6`, so whenever the consecutive day happened to
+be a Sunday (`datetime.weekday()` returns `6` for Sunday), the whole `elif`
+evaluated to `False` and execution fell through to the `else` branch, which
+resets `listening_streak` to `1` — identical to what happens on a real
+skipped day. There was no reason for a weekday check to be part of a
+"was yesterday exactly one day ago" comparison; it silently turned every
+Sunday into a false skipped-day.
+
+**My fix and side-effect check:** removed `and today.weekday() != 6` from the
+`elif`, leaving `elif days_since_last == 1:` as the sole condition for
+incrementing. Ran `pytest tests/test_streaks.py -v` — all 5 tests pass,
+including `test_streak_increments_on_sunday` which previously failed. Also
+re-verified manually: consecutive Saturday → Sunday → Monday now correctly
+goes 12 → 13 → 14, and separately confirmed the other side of the boundary
+still works — a real skipped day (Saturday → Monday, skipping Sunday
+entirely) still resets the streak to 1, so genuine gaps are unaffected.
