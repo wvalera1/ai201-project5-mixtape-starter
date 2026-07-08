@@ -1,5 +1,66 @@
 # Mixtape — Bug Hunt Submission
 
+## AI Usage
+
+I used Claude (via Claude Code) as my primary tool throughout this project,
+for codebase orientation, reproduction, and debugging — not just for writing
+the final fix lines. Specifics, including where it helped and where I had to
+verify or correct its direction:
+
+- **Codebase orientation:** gave it each file in `routes/` and `services/`
+  and asked what each function does and how routes call into services. This
+  produced the codebase map quickly, but the useful part was cross-checking
+  its claims against the actual file contents myself (e.g. confirming
+  `routes/` really is a thin pass-through with no business logic, rather than
+  taking that summary at face value).
+
+- **Data flow tracing:** asked it to trace the rating → notification call
+  chain and to diff `rate_song()` against `add_to_playlist()` in the same
+  file. Having it lay both functions side by side made the missing
+  `create_notification()` call in `rate_song()` immediately visible — this is
+  a case where "give the AI two similar code paths and ask what's different"
+  worked exactly as expected.
+
+- **Reproduction, not just explanation:** rather than asking it to "find the
+  bug," I had it actually run the app (`flask run`), query the seeded SQLite
+  DB, hit live endpoints with `curl`, and write small throwaway scripts that
+  called the real service functions directly with controlled inputs (e.g.
+  simulating a Saturday→Sunday transition for the streak bug, since real
+  calendar time can't be fast-forwarded in one sitting). This caught things a
+  pure code-reading pass would have missed.
+
+- **Where it was wrong / where I had to verify:** the codebase map's initial
+  read of Issue #3 (`search_songs()`'s missing `.distinct()` on a fan-out
+  join) looked like an obviously correct diagnosis just from reading the
+  code — and I initially planned to fix it on that basis. But when we
+  actually tried to reproduce it live, it didn't reproduce: hitting
+  `GET /songs/search?q=Anthem` returned the 3-tag song once, not three times.
+  Rather than accept "the code looks buggy" as sufficient, we verified with
+  raw SQL execution (confirmed the join really does fan out to 3 rows at the
+  database level) and a minimal two-table reproduction with no relation to
+  the `Song`/`Tag` models at all — which showed the installed SQLAlchemy
+  version (2.0.51) auto-deduplicates `Query.all()` results on a plain
+  fan-out join, independent of any app code. That's a case where "the code
+  is wrong" and "the bug is observable" turned out to be different
+  questions, and only actually running the app answered the second one. I
+  swapped Issue #3 out for Issue #4 as a result, instead of fixing something
+  I couldn't demonstrate was broken.
+
+- **Bonus finding, not blindly trusted either:** while reproducing Issue #5
+  live, a `POST /playlists/<id>/songs` call 500'd. Rather than assume this
+  was expected or unrelated, we pulled the actual traceback from the Flask
+  log, which pointed to a NOT NULL constraint on `playlist_entries.position` —
+  a second, undocumented bug in `add_to_playlist()`. It's noted in the
+  reproduction section but intentionally left unfixed, since it wasn't one
+  of the three bugs I chose to fix.
+
+- **Verification discipline:** for every fix, I had it run the existing
+  `pytest` suite before and after, plus manual before/after checks on both
+  sides of each boundary condition (e.g. a real skipped day still resets the
+  streak; a single-song playlist doesn't come back empty). I treated "the
+  fix looks right" as insufficient — the standard was the test suite passing
+  and the originally-reported symptom no longer reproducing.
+
 ## Codebase Map
 
 ### App structure
