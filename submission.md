@@ -122,3 +122,80 @@ across the request path.
   i.e. whichever was added most recently. Matches darius's report (always the
   newest song missing, "freed" once another song is added after it) and
   `test_playlist_returns_all_songs`.
+
+## Reproduction (Milestone 2)
+
+Chosen bugs: **#1, #4, #5**. All three were reproduced against the real
+running app (`flask run`) and the seeded database, with **no source changes**.
+Any DB rows created during reproduction (a test rating, a test playlist entry)
+were deleted afterward to restore the seeded state.
+
+### Issue #1 — streak resets on Sunday
+
+**How reproduced:** real calendar-day progression can't be triggered live in
+one sitting, so I called the actual (unmodified) `update_listening_streak()`
+function directly against a `User` row with `listening_streak=12` and
+`last_listened_at` set to Saturday 2026-07-04 22:00 UTC (kenji's real starting
+streak value), then invoked it again with `now = Sunday 2026-07-05 08:00 UTC`
+— a true consecutive day.
+
+**Result:** streak dropped from 12 → **1** instead of incrementing to 13.
+Continuing to Monday 2026-07-06 bumped it to 2 — matching kenji's report
+exactly ("This is the second time it's happened, and both times it was a
+Sunday... Listening again on Monday bumped it to 2").
+
+**Root cause confirmed:** `today.weekday() != 6` in `streak_service.py:73`
+treats Sunday as a special case that forces a reset even when
+`days_since_last == 1`.
+
+### Issue #4 — no notification when a friend rates your song
+
+**How reproduced:**
+1. `GET /users/<nova_id>/notifications` — baseline: 1 existing notification
+   (a working "song added to playlist" notification from seed data).
+2. `POST /songs/<midnight_drive_id>/rate` with
+   `{"user_id": "<kenji_id>", "score": 5}` — song is shared by nova, rated by
+   kenji (her friend). Response: `201`, rating created successfully.
+3. Verified the `Rating` row directly in the DB — persisted correctly
+   (user_id, song_id, score=5).
+4. `GET /users/<nova_id>/notifications` again — **still only 1 notification**,
+   the same playlist-add one from step 1. No new notification was created for
+   the rating.
+
+**Result:** matches aaliya's report precisely — "rating is saved... but no
+notification is ever created."
+
+**Root cause confirmed:** `rate_song()` in `notification_service.py` never
+calls `create_notification()`, unlike its sibling `add_to_playlist()` in the
+same file which does.
+
+### Issue #5 — last playlist song missing
+
+**How reproduced:**
+1. Queried `playlist_entries` directly for "Friday Energy" (darius's own
+   playlist): 7 raw rows, positions 1–7.
+2. `GET /playlists/<friday_energy_id>/songs` — API returned `count: 6`,
+   missing position 7 ("Harlem Renaissance").
+3. Simulated adding an 8th song (`add_to_playlist`/`POST` is separately broken
+   — see below — so I inserted the `playlist_entries` row directly, the same
+   way `seed_data.py` does) at position 8.
+4. Re-fetched — API now returned `count: 7`: position 7 ("Harlem Renaissance")
+   reappeared, and position 8 (the newly added song) became the new missing
+   entry.
+
+**Result:** exactly matches darius's report — the last-added song is always
+hidden, and adding another song "frees" the previous one while hiding the new
+one.
+
+**Root cause confirmed:** `get_playlist_songs()` in `playlist_service.py:66`
+does `songs[:-1]`, unconditionally dropping the last song in position order.
+
+**Side discovery (not one of the 5 tracked issues):** `POST
+/playlists/<id>/songs` currently 500s on every call —
+`add_to_playlist()` does `playlist.songs.append(song)`, but `playlist_entries`
+has NOT-NULL columns (`position`, `added_by`) that a plain `secondary=`
+relationship append doesn't populate, causing
+`sqlite3.IntegrityError: NOT NULL constraint failed: playlist_entries.position`.
+This blocks the "add a song via the API" step of reproducing #5 through the
+route (worked around via direct DB insert instead) and is out of scope for the
+three chosen fixes, but worth flagging separately.
